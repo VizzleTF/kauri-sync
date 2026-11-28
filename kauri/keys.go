@@ -1,5 +1,5 @@
 // Package kauri is the reference implementation of the client side of Kauri
-// Sync v1 (docs/sync.md in github.com/VizzleTF/kauri): key derivation from
+// Sync v2 (docs/sync.md in github.com/VizzleTF/kauri): key derivation from
 // the sync code, record and blob encryption, envelopes, request signatures
 // and pairing. The Windows and macOS clients are checked against test
 // vectors generated from it.
@@ -8,6 +8,7 @@ package kauri
 import (
 	"crypto/ed25519"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -15,7 +16,7 @@ import (
 )
 
 // Protocol is the protocol version this package implements.
-const Protocol = 1
+const Protocol = 2
 
 const salt = "kauri-sync/v1"
 
@@ -67,16 +68,20 @@ func (c *Chain) Words() string {
 // AuthPublic is the chain key's public key.
 func (c *Chain) AuthPublic() ed25519.PublicKey { return c.AuthKey.Public().(ed25519.PublicKey) }
 
-// AddSignature is chain_sig for adding a device (§7.2).
-func (c *Chain) AddSignature(devicePub ed25519.PublicKey) []byte {
-	return ed25519.Sign(c.AuthKey, AddMessage(c.ID[:], devicePub))
+// AddSignature is chain_sig for adding a device (§7.2). It binds all three
+// public keys of the device to the chain.
+func (c *Chain) AddSignature(sign ed25519.PublicKey, x25519, mlkem []byte) []byte {
+	return ed25519.Sign(c.AuthKey, AddMessage(c.ID[:], sign, x25519, mlkem))
 }
 
 // AddMessage is what chain_sig signs.
-func AddMessage(chainID []byte, devicePub ed25519.PublicKey) []byte {
-	m := []byte("kauri-sync/v1/add\x00")
-	m = append(m, chainID...)
-	return append(m, devicePub...)
+func AddMessage(chainID []byte, sign ed25519.PublicKey, x25519, mlkem []byte) []byte {
+	return cat([]byte("kauri-sync/v2/add\x00"), chainID, sign, x25519, mlkem)
+}
+
+// VerifyDevice checks a device's chain_sig against the chain key.
+func VerifyDevice(chainKey ed25519.PublicKey, chainID []byte, sign ed25519.PublicKey, x25519, mlkem, sig []byte) bool {
+	return len(chainKey) == ed25519.PublicKeySize && ed25519.Verify(chainKey, AddMessage(chainID, sign, x25519, mlkem), sig)
 }
 
 // IDHash is what the server stores for a chain: SHA-256(chain_id).
@@ -110,4 +115,30 @@ func cat(parts ...[]byte) []byte {
 		out = append(out, p...)
 	}
 	return out
+}
+
+// ForwardPayload is what a chain move seals to each remaining device (§9):
+// the next chain secret and a tag under the old wrap_key, which the server
+// lacks, so the server cannot hand a device a chain secret of its own.
+func (c *Chain) ForwardPayload(next [32]byte) []byte {
+	return cat(next[:], c.forwardTag(next))
+}
+
+// OpenForward checks a forward payload and returns the next chain secret.
+func (c *Chain) OpenForward(payload []byte) ([32]byte, error) {
+	var next [32]byte
+	if len(payload) != 64 {
+		return next, fmt.Errorf("kauri: a forward payload has 64 bytes")
+	}
+	copy(next[:], payload[:32])
+	if !hmac.Equal(payload[32:], c.forwardTag(next)) {
+		return next, fmt.Errorf("kauri: the forward was not made by a member of the chain")
+	}
+	return next, nil
+}
+
+func (c *Chain) forwardTag(next [32]byte) []byte {
+	m := hmac.New(sha256.New, c.WrapKey[:])
+	m.Write(cat([]byte("kauri-sync/v2/forward\x00"), c.ID[:], next[:]))
+	return m.Sum(nil)
 }

@@ -119,15 +119,19 @@ func TestEnvelopes(t *testing.T) {
 func TestRequestSignature(t *testing.T) {
 	d := NewDevice()
 	nonce := make([]byte, 16)
-	sig := d.SignRequest("POST", "/v1/records", 1762600000, nonce, []byte(`{}`))
-	if !VerifyRequest(d.Public(), "POST", "/v1/records", 1762600000, nonce, []byte(`{}`), sig) {
+	chain := make([]byte, 32)
+	sig := d.SignRequest("POST", "/v1/records", 1762600000, nonce, chain, []byte(`{}`))
+	if !VerifyRequest(d.Public(), "POST", "/v1/records", 1762600000, nonce, chain, []byte(`{}`), sig) {
 		t.Fatal("verify")
 	}
-	if VerifyRequest(d.Public(), "POST", "/v1/records", 1762600001, nonce, []byte(`{}`), sig) {
+	if VerifyRequest(d.Public(), "POST", "/v1/records", 1762600001, nonce, chain, []byte(`{}`), sig) {
 		t.Fatal("time not bound")
 	}
+	if VerifyRequest(d.Public(), "POST", "/v1/records", 1762600000, nonce, bytes.Repeat([]byte{1}, 32), []byte(`{}`), sig) {
+		t.Fatal("chain not bound")
+	}
 	nonce[0] = 1
-	if VerifyRequest(d.Public(), "POST", "/v1/records", 1762600000, nonce, []byte(`{}`), sig) {
+	if VerifyRequest(d.Public(), "POST", "/v1/records", 1762600000, nonce, chain, []byte(`{}`), sig) {
 		t.Fatal("nonce not bound")
 	}
 }
@@ -189,5 +193,28 @@ func TestNormalizePairCode(t *testing.T) {
 	}
 	if _, err := NormalizePairCode("ABCD-EFGH-JKU0"); err == nil {
 		t.Fatal("U accepted")
+	}
+}
+
+func TestForwardAndDeviceBinding(t *testing.T) {
+	c := DeriveChain(NewChainSecret())
+	next := NewChainSecret()
+	got, err := c.OpenForward(c.ForwardPayload(next))
+	if err != nil || got != next {
+		t.Fatalf("open forward: %v", err)
+	}
+	// The server knows chain_id but not wrap_key, so it cannot make a tag.
+	forged := append(next[:], make([]byte, 32)...)
+	if _, err := c.OpenForward(forged); err == nil {
+		t.Fatal("forged forward accepted")
+	}
+	d := NewDevice()
+	r := d.Recipient()
+	sig := c.AddSignature(d.Public(), r.X25519, r.MLKEM)
+	if !VerifyDevice(c.AuthPublic(), c.ID[:], d.Public(), r.X25519, r.MLKEM, sig) {
+		t.Fatal("verify device")
+	}
+	if VerifyDevice(c.AuthPublic(), c.ID[:], d.Public(), NewDevice().Recipient().X25519, r.MLKEM, sig) {
+		t.Fatal("swapped x25519 key accepted")
 	}
 }
