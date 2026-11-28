@@ -92,7 +92,7 @@ func main() {
 	dev, _ := kauri.DeviceFromSeeds(seq(32, 0x10), seq(32, 0x30), seq(64, 0x50))
 	reqNonce := seq(16, 0xc0)
 	reqBody := []byte(`{"records":[]}`)
-	sig := dev.SignRequest("POST", "/v1/records", 1762600000, reqNonce, reqBody)
+	sig := dev.SignRequest("POST", "/v1/records", 1762600000, reqNonce, c.ID[:], reqBody)
 	out["device"] = map[string]any{
 		"ed25519_seed":        h(seq(32, 0x10)),
 		"x25519_priv":         h(seq(32, 0x30)),
@@ -100,8 +100,9 @@ func main() {
 		"ed25519_pub":         h(dev.Public()),
 		"x25519_pub":          h(dev.Recipient().X25519),
 		"mlkem768_pub_sha256": func() string { s := sha256.Sum256(dev.Recipient().MLKEM); return h(s[:]) }(),
+		"mlkem768_pub":        h(dev.Recipient().MLKEM),
 		"device_id":           h(dev.ID()),
-		"chain_sig":           h(c.AddSignature(dev.Public())),
+		"chain_sig":           h(c.AddSignature(dev.Public(), dev.Recipient().X25519, dev.Recipient().MLKEM)),
 		"name":                "Ivan's MacBook",
 	}
 	out["request"] = map[string]any{
@@ -110,7 +111,8 @@ func main() {
 		"time":      1762600000,
 		"nonce":     h(reqNonce),
 		"body":      string(reqBody),
-		"message":   h(kauri.RequestMessage("POST", "/v1/records", 1762600000, reqNonce, reqBody)),
+		"chain_id":  h(c.ID[:]),
+		"message":   h(kauri.RequestMessage("POST", "/v1/records", 1762600000, reqNonce, c.ID[:], reqBody)),
 		"signature": h(sig),
 	}
 
@@ -118,11 +120,22 @@ func main() {
 	old := *dev
 	old.MLKEM = nil
 	classic, _ := kauri.SealEnvelope(c.ID[:], 1, old.Recipient(), dk[:])
+	next := seq(32, 0xe0)
+	var nextSecret [32]byte
+	copy(nextSecret[:], next)
+	fwdPayload := c.ForwardPayload(nextSecret)
+	fwd, _ := kauri.SealEnvelope(c.ID[:], 0, dev.Recipient(), fwdPayload)
 	out["envelopes"] = map[string]any{
 		"_note":  "Open these with the device keys above; the payload is record.data_key.",
 		"epoch":  1,
 		"hybrid": h(hybrid),
 		"x25519": h(classic),
+	}
+	out["forward"] = map[string]any{
+		"_note":       "A chain move (§9): open the envelope with the device keys at epoch 0; the payload is next_secret || HMAC-SHA-256(wrap_key, \"kauri-sync/v2/forward\" || 0x00 || chain_id || next_secret).",
+		"next_secret": h(next),
+		"payload":     h(fwdPayload),
+		"envelope":    h(fwd),
 	}
 
 	code := "ABCD-EFGH-JKMN"

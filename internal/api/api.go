@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -208,8 +209,8 @@ func (a *API) authenticate(w http.ResponseWriter, r *http.Request, m mode) (*cal
 		fail(w, http.StatusUnauthorized, msg)
 		return nil, false
 	}
-	if p := r.Header.Get(kauri.HeaderProtocol); p != "" && p != strconv.Itoa(kauri.Protocol) {
-		fail(w, http.StatusBadRequest, "unsupported protocol version")
+	if r.Header.Get(kauri.HeaderProtocol) != strconv.Itoa(kauri.Protocol) {
+		fail(w, http.StatusBadRequest, "unsupported protocol version: this server speaks "+strconv.Itoa(kauri.Protocol))
 		return nil, false
 	}
 	chainID, err1 := kauri.B64.DecodeString(r.Header.Get(kauri.HeaderChain))
@@ -232,7 +233,7 @@ func (a *API) authenticate(w http.ResponseWriter, r *http.Request, m mode) (*cal
 		fail(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return nil, false
 	}
-	if !kauri.VerifyRequest(pub, r.Method, r.URL.RequestURI(), unix, nonce, body, sig) {
+	if !kauri.VerifyRequest(pub, r.Method, r.URL.RequestURI(), unix, nonce, chainID, body, sig) {
 		return unauthorized("bad signature")
 	}
 	sigHash := sha256.Sum256(sig)
@@ -331,11 +332,16 @@ func (d deviceInfo) valid() error {
 	return nil
 }
 
-func (d deviceInfo) row() store.Device {
-	return store.Device{ID: kauri.DeviceID(ed25519.PublicKey(d.Sign)), Sign: d.Sign, X25519: d.X25519, MLKEM: d.MLKEM, Name: d.Name}
+func (d deviceInfo) row(chainSig []byte) store.Device {
+	return store.Device{ID: kauri.DeviceID(ed25519.PublicKey(d.Sign)), Sign: d.Sign, X25519: d.X25519, MLKEM: d.MLKEM, Name: d.Name, ChainSig: chainSig}
 }
 
-const maxEnvelope = 1 + 32 + 1088 + 24 + 32 + 16
+func (d deviceInfo) signed(chainKey, chainID, sig []byte) bool {
+	return kauri.VerifyDevice(chainKey, chainID, ed25519.PublicKey(d.Sign), d.X25519, d.MLKEM, sig)
+}
+
+// a forward payload (§9) is 64 bytes, a data key 32
+const maxEnvelope = 1 + 32 + 1088 + 24 + 64 + 16
 
 func (a *API) createChain(w http.ResponseWriter, r *http.Request, c *caller) {
 	if !allow(w, a.ChainCreates, addrKey(r)) {
@@ -362,14 +368,14 @@ func (a *API) createChain(w http.ResponseWriter, r *http.Request, c *caller) {
 	case !bytes.Equal(req.Device.Sign, c.devicePub):
 		fail(w, http.StatusBadRequest, "device.sign must be the signing device")
 		return
-	case len(req.ChainKey) != ed25519.PublicKeySize || !ed25519.Verify(ed25519.PublicKey(req.ChainKey), kauri.AddMessage(c.chainID, c.devicePub), req.ChainSig):
+	case !req.Device.signed(req.ChainKey, c.chainID, req.ChainSig):
 		fail(w, http.StatusUnauthorized, "bad chain_sig")
 		return
 	case req.Keyring.Epoch != 1 || len(req.Keyring.Wrapped) != 24+32+16 || len(req.Keyring.Envelope) == 0 || len(req.Keyring.Envelope) > maxEnvelope:
 		fail(w, http.StatusBadRequest, "bad keyring")
 		return
 	}
-	err := a.Store.CreateChain(r.Context(), c.chain, req.ChainKey, req.Device.row(), req.Keyring.Wrapped, req.Keyring.Envelope)
+	err := a.Store.CreateChain(r.Context(), c.chain, req.ChainKey, req.Device.row(req.ChainSig), req.Keyring.Wrapped, req.Keyring.Envelope)
 	switch {
 	case errors.Is(err, store.ErrChainExists):
 		fail(w, http.StatusConflict, "the chain exists")
@@ -397,19 +403,20 @@ func (a *API) addDevice(w http.ResponseWriter, r *http.Request, c *caller) {
 		fail(w, http.StatusBadRequest, "envelope too large")
 		return
 	}
-	if !c.member {
-		// Recovery from the sync code: the device adds itself with chain_sig.
-		if !bytes.Equal(req.Device.Sign, c.devicePub) || len(req.Envelope) != 0 ||
-			!ed25519.Verify(ed25519.PublicKey(c.row.AuthKey), kauri.AddMessage(c.chainID, c.devicePub), req.ChainSig) {
-			fail(w, http.StatusUnauthorized, "a new device must sign for itself with chain_sig")
-			return
-		}
+	if !req.Device.signed(c.row.AuthKey, c.chainID, req.ChainSig) {
+		fail(w, http.StatusUnauthorized, "bad chain_sig")
+		return
+	}
+	// Recovery from the sync code: a new device adds itself.
+	if !c.member && (!bytes.Equal(req.Device.Sign, c.devicePub) || len(req.Envelope) != 0) {
+		fail(w, http.StatusUnauthorized, "a new device must sign for itself with chain_sig")
+		return
 	}
 	var env []byte
 	if len(req.Envelope) > 0 {
 		env = req.Envelope
 	}
-	err := a.Store.AddDevice(r.Context(), c.chain, req.Device.row(), env)
+	err := a.Store.AddDevice(r.Context(), c.chain, req.Device.row(req.ChainSig), env)
 	switch {
 	case errors.Is(err, store.ErrNoDevice):
 		fail(w, http.StatusForbidden, "this device was removed from the chain")
@@ -424,13 +431,14 @@ func (a *API) addDevice(w http.ResponseWriter, r *http.Request, c *caller) {
 }
 
 type deviceOut struct {
-	ID      Bytes  `json:"id"`
-	Sign    Bytes  `json:"sign"`
-	X25519  Bytes  `json:"x25519"`
-	MLKEM   Bytes  `json:"mlkem"`
-	Name    Bytes  `json:"name"`
-	Added   int64  `json:"added"`
-	Removed *int64 `json:"removed"`
+	ID       Bytes  `json:"id"`
+	Sign     Bytes  `json:"sign"`
+	X25519   Bytes  `json:"x25519"`
+	MLKEM    Bytes  `json:"mlkem"`
+	Name     Bytes  `json:"name"`
+	ChainSig Bytes  `json:"chain_sig"`
+	Added    int64  `json:"added"`
+	Removed  *int64 `json:"removed"`
 }
 
 func (a *API) listDevices(w http.ResponseWriter, r *http.Request, c *caller) {
@@ -441,7 +449,7 @@ func (a *API) listDevices(w http.ResponseWriter, r *http.Request, c *caller) {
 	}
 	out := make([]deviceOut, 0, len(devs))
 	for _, d := range devs {
-		o := deviceOut{ID: d.ID, Sign: d.Sign, X25519: d.X25519, MLKEM: d.MLKEM, Name: d.Name, Added: d.Added.Unix()}
+		o := deviceOut{ID: d.ID, Sign: d.Sign, X25519: d.X25519, MLKEM: d.MLKEM, Name: d.Name, ChainSig: d.ChainSig, Added: d.Added.Unix()}
 		if d.Removed != nil {
 			t := d.Removed.Unix()
 			o.Removed = &t
@@ -481,7 +489,20 @@ func (a *API) removeDevice(w http.ResponseWriter, r *http.Request, c *caller) {
 // ---- keyring ----
 
 func (a *API) keyring(w http.ResponseWriter, r *http.Request, c *caller) {
-	epoch, wrapped, env, err := a.Store.Keyring(r.Context(), c.chain, c.deviceID)
+	want := 0
+	if e := r.URL.Query().Get("epoch"); e != "" {
+		n, err := strconv.Atoi(e)
+		if err != nil || n < 1 || n > math.MaxInt32 {
+			fail(w, http.StatusBadRequest, "bad epoch")
+			return
+		}
+		want = n
+	}
+	epoch, wrapped, env, err := a.Store.Keyring(r.Context(), c.chain, c.deviceID, want)
+	if errors.Is(err, store.ErrEpoch) {
+		fail(w, http.StatusNotFound, "no such epoch")
+		return
+	}
 	if err != nil {
 		a.internal(w, err)
 		return

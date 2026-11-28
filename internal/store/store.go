@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS devices (
 	removed  timestamptz,
 	PRIMARY KEY (chain, id)
 );
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS chain_sig bytea NOT NULL DEFAULT ''::bytea;
 CREATE TABLE IF NOT EXISTS keyrings (
 	chain    bytea NOT NULL REFERENCES chains(id) ON DELETE CASCADE,
 	epoch    integer NOT NULL,
@@ -155,9 +156,9 @@ type Chain struct {
 
 // Device is a device's row.
 type Device struct {
-	ID, Sign, X25519, MLKEM, Name []byte
-	Added                         time.Time
-	Removed                       *time.Time
+	ID, Sign, X25519, MLKEM, Name, ChainSig []byte
+	Added                                   time.Time
+	Removed                                 *time.Time
 }
 
 // Chain returns a chain.
@@ -186,13 +187,13 @@ func (s *Store) Device(ctx context.Context, chain, id []byte) (Device, error) {
 
 // Devices lists a chain's devices.
 func (s *Store) Devices(ctx context.Context, chain []byte) ([]Device, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, sign, x25519, mlkem, name, added, removed FROM devices WHERE chain = $1 ORDER BY added`, chain)
+	rows, err := s.Pool.Query(ctx, `SELECT id, sign, x25519, mlkem, name, chain_sig, added, removed FROM devices WHERE chain = $1 ORDER BY added`, chain)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Device, error) {
 		var d Device
-		err := r.Scan(&d.ID, &d.Sign, &d.X25519, &d.MLKEM, &d.Name, &d.Added, &d.Removed)
+		err := r.Scan(&d.ID, &d.Sign, &d.X25519, &d.MLKEM, &d.Name, &d.ChainSig, &d.Added, &d.Removed)
 		return d, err
 	})
 }
@@ -228,9 +229,9 @@ func (s *Store) CreateChain(ctx context.Context, id, authKey []byte, d Device, w
 }
 
 func insertDevice(ctx context.Context, tx pgx.Tx, chain []byte, d Device) error {
-	_, err := tx.Exec(ctx, `INSERT INTO devices (chain, id, sign, x25519, mlkem, name) VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (chain, id) DO UPDATE SET x25519 = excluded.x25519, mlkem = excluded.mlkem, name = excluded.name
-		WHERE devices.removed IS NULL`, chain, d.ID, d.Sign, d.X25519, d.MLKEM, d.Name)
+	_, err := tx.Exec(ctx, `INSERT INTO devices (chain, id, sign, x25519, mlkem, name, chain_sig) VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (chain, id) DO UPDATE SET x25519 = excluded.x25519, mlkem = excluded.mlkem, name = excluded.name, chain_sig = excluded.chain_sig
+		WHERE devices.removed IS NULL`, chain, d.ID, d.Sign, d.X25519, d.MLKEM, d.Name, d.ChainSig)
 	return err
 }
 
@@ -279,10 +280,15 @@ func (s *Store) RemoveDevice(ctx context.Context, chain, id []byte) error {
 	return err
 }
 
-// Keyring returns the current epoch, its wrapped key and the envelope of a device.
-func (s *Store) Keyring(ctx context.Context, chain, device []byte) (epoch int, wrapped, envelope []byte, err error) {
-	err = s.Pool.QueryRow(ctx, `SELECT c.epoch, k.wrapped FROM chains c JOIN keyrings k ON k.chain = c.id AND k.epoch = c.epoch WHERE c.id = $1`, chain).Scan(&epoch, &wrapped)
+// Keyring returns the keyring of an epoch, or of the current one if want is
+// 0, and the device's envelope in it.
+func (s *Store) Keyring(ctx context.Context, chain, device []byte, want int) (epoch int, wrapped, envelope []byte, err error) {
+	err = s.Pool.QueryRow(ctx, `SELECT k.epoch, k.wrapped FROM chains c JOIN keyrings k ON k.chain = c.id
+		AND k.epoch = CASE WHEN $2 = 0 THEN c.epoch ELSE $2 END WHERE c.id = $1`, chain, want).Scan(&epoch, &wrapped)
 	if errors.Is(err, pgx.ErrNoRows) {
+		if want != 0 {
+			return 0, nil, nil, ErrEpoch
+		}
 		return 0, nil, nil, ErrNoChain
 	}
 	if err != nil {

@@ -98,7 +98,7 @@ func (c *Client) send(ctx context.Context, method, path string, body []byte, cty
 	req.Header.Set(HeaderChain, B64.EncodeToString(c.Chain.ID[:]))
 	req.Header.Set(HeaderDevice, B64.EncodeToString(c.Device.Public()))
 	req.Header.Set(HeaderTime, strconv.FormatInt(unix, 10))
-	req.Header.Set(HeaderSignature, B64.EncodeToString(c.Device.SignRequest(method, req.URL.RequestURI(), unix, nonce, body)))
+	req.Header.Set(HeaderSignature, B64.EncodeToString(c.Device.SignRequest(method, req.URL.RequestURI(), unix, nonce, c.Chain.ID[:], body)))
 	if body != nil {
 		req.Header.Set("Content-Type", ctype)
 	}
@@ -133,7 +133,7 @@ func (c *Client) CreateChain(ctx context.Context, name string) ([32]byte, error)
 	}
 	body := mustJSON(map[string]any{
 		"chain_key": b64(c.Chain.AuthPublic()),
-		"chain_sig": b64(c.Chain.AddSignature(c.Device.Public())),
+		"chain_sig": b64(c.selfSignature()),
 		"device":    c.DeviceInfo(name),
 		"keyring":   map[string]any{"epoch": 1, "wrapped": b64(c.Chain.WrapDataKey(dk, 1)), "envelope": b64(env)},
 	})
@@ -144,9 +144,14 @@ func (c *Client) CreateChain(ctx context.Context, name string) ([32]byte, error)
 func (c *Client) JoinWithCode(ctx context.Context, name string) error {
 	body := mustJSON(map[string]any{
 		"device":    c.DeviceInfo(name),
-		"chain_sig": b64(c.Chain.AddSignature(c.Device.Public())),
+		"chain_sig": b64(c.selfSignature()),
 	})
 	return c.Do(ctx, "POST", "/v1/devices", body, nil)
+}
+
+func (c *Client) selfSignature() []byte {
+	r := c.Device.Recipient()
+	return c.Chain.AddSignature(c.Device.Public(), r.X25519, r.MLKEM)
 }
 
 // Keyring is the current epoch and this device's way to its data key.
@@ -156,12 +161,24 @@ type Keyring struct {
 	Envelope string `json:"envelope"`
 }
 
-// DataKey fetches the keyring and opens the data key, from the envelope if
-// there is one, otherwise from the wrapped copy.
+// DataKey fetches the current epoch's keyring and unwraps its data key.
 func (c *Client) DataKey(ctx context.Context) (uint32, [32]byte, error) {
+	return c.dataKey(ctx, "/v1/keyring")
+}
+
+// DataKeyAt unwraps the data key of an earlier epoch.
+func (c *Client) DataKeyAt(ctx context.Context, epoch uint32) ([32]byte, error) {
+	e, dk, err := c.dataKey(ctx, fmt.Sprintf("/v1/keyring?epoch=%d", epoch))
+	if err == nil && e != epoch {
+		err = fmt.Errorf("kauri: asked for epoch %d, got %d", epoch, e)
+	}
+	return dk, err
+}
+
+func (c *Client) dataKey(ctx context.Context, path string) (uint32, [32]byte, error) {
 	var k Keyring
 	var dk [32]byte
-	if err := c.Do(ctx, "GET", "/v1/keyring", nil, &k); err != nil {
+	if err := c.Do(ctx, "GET", path, nil, &k); err != nil {
 		return 0, dk, err
 	}
 	// only the wrapped copy is authenticated by a key the server lacks; an envelope can be forged
@@ -334,7 +351,8 @@ func (c *Client) AddDevice(ctx context.Context, info map[string]string, epoch ui
 	if err != nil {
 		return err
 	}
-	return c.Do(ctx, "POST", "/v1/devices", mustJSON(map[string]any{"device": info, "envelope": b64(env)}), nil)
+	sig := c.Chain.AddSignature(sign, x, ml)
+	return c.Do(ctx, "POST", "/v1/devices", mustJSON(map[string]any{"device": info, "chain_sig": b64(sig), "envelope": b64(env)}), nil)
 }
 
 // Unsigned requests for the new device during pairing.
@@ -374,4 +392,38 @@ func PairJoin(ctx context.Context, server, slot string, msg, confirm, box []byte
 func SlotHex(s string) bool {
 	b, err := hex.DecodeString(s)
 	return err == nil && len(b) == 32
+}
+
+// DeviceOut is a device from GET /v1/devices.
+type DeviceOut struct {
+	ID       string `json:"id"`
+	Sign     string `json:"sign"`
+	X25519   string `json:"x25519"`
+	MLKEM    string `json:"mlkem"`
+	Name     string `json:"name"`
+	ChainSig string `json:"chain_sig"`
+	Added    int64  `json:"added"`
+	Removed  *int64 `json:"removed"`
+}
+
+// Recipient returns the device's envelope keys if its chain_sig proves that
+// a holder of the sync code added these keys, and false otherwise.
+func (d DeviceOut) Recipient(chain *Chain) (Recipient, bool) {
+	sign, e1 := B64.DecodeString(d.Sign)
+	x, e2 := B64.DecodeString(d.X25519)
+	ml, e3 := B64.DecodeString(d.MLKEM)
+	sig, e4 := B64.DecodeString(d.ChainSig)
+	if errors.Join(e1, e2, e3, e4) != nil || !VerifyDevice(chain.AuthPublic(), chain.ID[:], sign, x, ml, sig) {
+		return Recipient{}, false
+	}
+	return Recipient{ID: DeviceID(sign), X25519: x, MLKEM: ml}, true
+}
+
+// Devices lists the chain's devices.
+func (c *Client) Devices(ctx context.Context) ([]DeviceOut, error) {
+	var out struct {
+		Devices []DeviceOut `json:"devices"`
+	}
+	err := c.Do(ctx, "GET", "/v1/devices", nil, &out)
+	return out.Devices, err
 }

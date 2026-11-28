@@ -15,7 +15,7 @@ Kauri Sync is the sync server of [Kauri Clip](https://github.com/VizzleTF/kauri)
 - **Pairing.** A device of the chain shows a code such as `ABCD-EFGH-JKMN`, and the new device types it in. The two run SPAKE2 (RFC 9382) through the server, which relays only PAKE messages and ciphertext. The code allows one online guess and no offline guessing.
 - **Losing a device.** Removing a device moves the chain to new keys (`/v1/forward`). The lost device can read or write nothing new.
 
-The protocol is specified in [docs/sync.md](https://github.com/VizzleTF/kauri/blob/main/docs/sync.md) in the Kauri Clip repository, with test vectors in `docs/sync-vectors/`. The Go package [`kauri`](kauri) in this repository is the reference client implementation. The vectors come from it, and the end-to-end tests run it against the server.
+This server speaks protocol version 2 and refuses version 1 clients, so update Kauri Clip on every device together with the server. Chains and data from version 1 carry over. The protocol is specified in [docs/sync.md](https://github.com/VizzleTF/kauri/blob/main/docs/sync.md) in the Kauri Clip repository, with test vectors in `docs/sync-vectors/`. The Go package [`kauri`](kauri) in this repository is the reference client implementation. The vectors come from it, and the end-to-end tests run it against the server.
 
 ## Run your own server
 

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -337,7 +338,18 @@ func TestBlobsLimitsAndForward(t *testing.T) {
 
 	// Forward the chain to new secrets for B.
 	next := kauri.NewChainSecret()
-	env, err := kauri.SealEnvelope(chain.ID[:], 0, b.Device.Recipient(), next[:])
+	devs, err := a.Devices(ctx)
+	must(t, err)
+	var rb kauri.Recipient
+	for _, d := range devs {
+		if r, ok := d.Recipient(chain); ok && string(r.ID) == string(b.Device.ID()) {
+			rb = r
+		}
+	}
+	if rb.ID == nil {
+		t.Fatal("B's keys do not carry a valid chain_sig")
+	}
+	env, err := kauri.SealEnvelope(chain.ID[:], 0, rb, chain.ForwardPayload(next))
 	must(t, err)
 	body, _ := json.Marshal(map[string]any{"envelopes": []map[string]string{{
 		"device": kauri.B64.EncodeToString(b.Device.ID()), "envelope": kauri.B64.EncodeToString(env),
@@ -350,10 +362,74 @@ func TestBlobsLimitsAndForward(t *testing.T) {
 	}
 	must(t, b.Do(ctx, "GET", "/v1/forward", nil, &fwd))
 	raw, _ := kauri.B64.DecodeString(fwd.Envelope)
-	got, err := b.Device.OpenEnvelope(chain.ID[:], 0, raw)
+	payload, err := b.Device.OpenEnvelope(chain.ID[:], 0, raw)
 	must(t, err)
-	if string(got) != string(next[:]) {
+	got, err := chain.OpenForward(payload)
+	must(t, err)
+	if got != next {
 		t.Fatal("forward envelope")
+	}
+}
+
+func TestDeviceBindingEpochsAndProtocol(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := context.Background()
+	chain := kauri.DeriveChain(kauri.NewChainSecret())
+	a := e.client(chain)
+	dk, err := a.CreateChain(ctx, "A")
+	must(t, err)
+
+	// A member cannot add keys that the chain key did not sign.
+	b := e.client(chain)
+	info := b.DeviceInfo("B")
+	body, _ := json.Marshal(map[string]any{"device": info, "chain_sig": kauri.B64.EncodeToString(make([]byte, 64))})
+	wantStatus(t, a.Do(ctx, "POST", "/v1/devices", body, nil), http.StatusUnauthorized)
+	must(t, a.AddDevice(ctx, info, 1, dk))
+	devs, err := a.Devices(ctx)
+	must(t, err)
+	for _, d := range devs {
+		if _, ok := d.Recipient(chain); !ok {
+			t.Fatalf("device %s has no valid chain_sig", d.ID)
+		}
+	}
+
+	// Earlier epochs stay readable.
+	dk2 := kauri.NewDataKey()
+	body, _ = json.Marshal(map[string]any{"epoch": 2, "wrapped": kauri.B64.EncodeToString(chain.WrapDataKey(dk2, 2)), "envelopes": []any{}})
+	must(t, a.Do(ctx, "POST", "/v1/keyring", body, nil))
+	if e, k, err := b.DataKey(ctx); err != nil || e != 2 || k != dk2 {
+		t.Fatalf("current epoch: %d %v", e, err)
+	}
+	if k, err := b.DataKeyAt(ctx, 1); err != nil || k != dk {
+		t.Fatalf("epoch 1: %v", err)
+	}
+	_, err = b.DataKeyAt(ctx, 7)
+	wantStatus(t, err, http.StatusNotFound)
+
+	// A request signed for another chain does not verify.
+	other := kauri.DeriveChain(kauri.NewChainSecret())
+	req, _ := http.NewRequest("GET", e.srv.URL+"/v1/changes", nil)
+	unix := time.Now().Unix()
+	nonce := make([]byte, 16)
+	req.Header.Set(kauri.HeaderProtocol, "2")
+	req.Header.Set(kauri.HeaderChain, kauri.B64.EncodeToString(chain.ID[:]))
+	req.Header.Set(kauri.HeaderDevice, kauri.B64.EncodeToString(a.Device.Public()))
+	req.Header.Set(kauri.HeaderTime, strconv.FormatInt(unix, 10))
+	req.Header.Set(kauri.HeaderNonce, kauri.B64.EncodeToString(nonce))
+	req.Header.Set(kauri.HeaderSignature, kauri.B64.EncodeToString(a.Device.SignRequest("GET", "/v1/changes", unix, nonce, other.ID[:], nil)))
+	resp, err := http.DefaultClient.Do(req)
+	must(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("cross-chain signature: %d", resp.StatusCode)
+	}
+	// Protocol 1 clients are refused.
+	req.Header.Set(kauri.HeaderProtocol, "1")
+	resp, err = http.DefaultClient.Do(req)
+	must(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("protocol 1: %d", resp.StatusCode)
 	}
 }
 
