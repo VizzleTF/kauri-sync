@@ -433,6 +433,17 @@ func TestDeviceBindingEpochsAndProtocol(t *testing.T) {
 	}
 }
 
+func TestMaxChains(t *testing.T) {
+	ctx := context.Background()
+	var n int
+	must(t, pool.QueryRow(ctx, `SELECT count(*) FROM chains`).Scan(&n))
+	e := newEnv(t, func(c *api.Config) { c.MaxChains = n + 1 })
+	_, err := e.client(kauri.DeriveChain(kauri.NewChainSecret())).CreateChain(ctx, "A")
+	must(t, err)
+	_, err = e.client(kauri.DeriveChain(kauri.NewChainSecret())).CreateChain(ctx, "B")
+	wantStatus(t, err, http.StatusForbidden)
+}
+
 func TestCleanCompactsTombstones(t *testing.T) {
 	e := newEnv(t, nil)
 	ctx := context.Background()

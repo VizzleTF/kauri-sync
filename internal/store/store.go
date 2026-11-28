@@ -208,8 +208,21 @@ func (s *Store) UseSignature(ctx context.Context, hash []byte, expires time.Time
 }
 
 // CreateChain stores a new chain with its first device and keyring.
-func (s *Store) CreateChain(ctx context.Context, id, authKey []byte, d Device, wrapped, envelope []byte) error {
+func (s *Store) CreateChain(ctx context.Context, id, authKey []byte, d Device, wrapped, envelope []byte, maxChains int) error {
 	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if maxChains > 0 {
+			// one create at a time, so concurrent creates cannot pass the cap together
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('kauri-sync:create-chain'))`); err != nil {
+				return err
+			}
+			var n int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM chains`).Scan(&n); err != nil {
+				return err
+			}
+			if n >= maxChains {
+				return ErrLimit
+			}
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO chains (id, auth_key) VALUES ($1, $2)`, id, authKey); err != nil {
 			var pe *pgconn.PgError
 			if errors.As(err, &pe) && pe.Code == "23505" {
