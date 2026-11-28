@@ -27,12 +27,12 @@ SYNC_DOMAIN=sync.example.com POSTGRES_PASSWORD=change-me docker compose up -d --
 curl https://sync.example.com/health    # prints "ok"
 ```
 
-Caddy gets the certificate and forwards to the server, which is not reachable any other way. In Kauri Clip, set the sync server to `https://sync.example.com`.
+Caddy gets the certificate and forwards to the server, which is not reachable any other way. In Kauri Clip, set the sync server to `https://sync.example.com`. The address must have no path: requests are signed over `/v1/...`, so the server cannot sit under a prefix such as `/kauri`.
 
 On a home network or behind Tailscale, where you have no domain:
 
 1. Remove the `caddy` service from `docker-compose.yml`.
-2. Publish the server's port as the file describes.
+2. Publish the server's port as the file describes, and delete `TRUSTED_PROXY`.
 
 Plain HTTP is fine on loopback or a private network, never over the internet. For a Cloudflare Tunnel, set `TRUSTED_PROXY` to the tunnel's address and `CLIENT_IP_HEADER=CF-Connecting-IP`.
 

@@ -426,7 +426,8 @@ func (s *Store) WriteRecords(ctx context.Context, chain []byte, writes []Write, 
 }
 
 // Changes returns up to limit records with a version above since, and
-// whether more follow.
+// whether more follow. The version is the cursor for the next call: the
+// last record's version when more follow, the chain head otherwise.
 func (s *Store) Changes(ctx context.Context, chain []byte, since int64, limit int) (int64, []Record, bool, error) {
 	c, err := s.Chain(ctx, chain)
 	if err != nil {
@@ -452,7 +453,9 @@ func (s *Store) Changes(ctx context.Context, chain []byte, since int64, limit in
 	}
 	more := len(recs) > limit
 	if more {
+		// the next page starts after this one, not at the head
 		recs = recs[:limit]
+		return recs[limit-1].Version, recs, more, nil
 	}
 	return c.Version, recs, more, nil
 }

@@ -165,7 +165,11 @@ type caller struct {
 	row       store.Chain
 	member    bool
 	body      []byte
+	sigHash   []byte
 }
+
+// bodyTimeout bounds how long a client may take to send a request body
+const bodyTimeout = time.Minute
 
 func (a *API) bodyLimit(r *http.Request) int64 {
 	switch {
@@ -182,9 +186,20 @@ func (a *API) bodyLimit(r *http.Request) int64 {
 func (a *API) signed(m mode, h func(http.ResponseWriter, *http.Request, *caller)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, ok := a.authenticate(w, r, m)
-		if ok {
-			h(w, r, c)
+		if !ok {
+			return
 		}
+		// recorded only after the caller is authorised, so strangers cost no writes
+		fresh, err := a.Store.UseSignature(r.Context(), c.sigHash, a.Now().Add(2*a.ClockSkew))
+		if err != nil {
+			a.internal(w, err)
+			return
+		}
+		if !fresh {
+			fail(w, http.StatusUnauthorized, "the signature was used already")
+			return
+		}
+		h(w, r, c)
 	}
 }
 
@@ -209,7 +224,10 @@ func (a *API) authenticate(w http.ResponseWriter, r *http.Request, m mode) (*cal
 	if d := now.Sub(time.Unix(unix, 0)); d > a.ClockSkew || d < -a.ClockSkew {
 		return unauthorized("the request time is too far from the server's clock")
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(now.Add(bodyTimeout))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, a.bodyLimit(r)))
+	_ = rc.SetReadDeadline(time.Time{})
 	if err != nil {
 		fail(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return nil, false
@@ -218,16 +236,8 @@ func (a *API) authenticate(w http.ResponseWriter, r *http.Request, m mode) (*cal
 		return unauthorized("bad signature")
 	}
 	sigHash := sha256.Sum256(sig)
-	fresh, err := a.Store.UseSignature(r.Context(), sigHash[:], now.Add(2*a.ClockSkew))
-	if err != nil {
-		a.internal(w, err)
-		return nil, false
-	}
-	if !fresh {
-		return unauthorized("the signature was used already")
-	}
 	hash := kauri.IDHash(chainID)
-	c := &caller{chainID: chainID, chain: hash[:], devicePub: pub, deviceID: kauri.DeviceID(pub), body: body}
+	c := &caller{chainID: chainID, chain: hash[:], devicePub: pub, deviceID: kauri.DeviceID(pub), body: body, sigHash: sigHash[:]}
 
 	row, err := a.Store.Chain(r.Context(), c.chain)
 	switch {
@@ -542,7 +552,9 @@ func (a *API) changes(w http.ResponseWriter, r *http.Request, c *caller) {
 	}
 	limit := 500
 	if l := q.Get("limit"); l != "" {
-		limit, err = strconv.Atoi(l)
+		var lerr error
+		limit, lerr = strconv.Atoi(l)
+		err = errors.Join(err, lerr)
 	}
 	if err != nil || since < 0 || limit < 1 {
 		fail(w, http.StatusBadRequest, "bad since or limit")
