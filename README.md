@@ -68,6 +68,7 @@ Everything is set with environment variables.
 | `TOMBSTONE_RETENTION` | `30d` | How long deleted records are kept before compaction |
 | `BLOB_GRACE` | `24h` | How long an unused blob is kept |
 | `FORWARD_RETENTION` | `90d` | How long a moved chain keeps its forwarding envelopes |
+| `MAX_CHAINS` | `0` | Chains the server keeps, for a server open to the internet. New chains past it get 403. `0` means no limit |
 | `CHAINS_PER_IP_PER_HOUR` | `10` | New chains per client address |
 | `PAIR_CODES_PER_HOUR` | `20` | Pairing codes per chain |
 | `PAIR_JOINS_PER_IP_PER_HOUR` | `30` | Pairing answers per client address |

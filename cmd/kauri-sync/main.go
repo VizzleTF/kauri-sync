@@ -81,6 +81,7 @@ type config struct {
 	tombstones       time.Duration
 	forwards         time.Duration
 	blobGrace        time.Duration
+	maxChains        int
 	chainsPerIP      int
 	pairCodes        int
 	pairJoins        int
@@ -121,6 +122,7 @@ func loadConfig() (config, error) {
 	}{
 		{"MAX_BATCH_RECORDS", "1000", &c.maxBatchRecords},
 		{"MAX_EVENT_STREAMS", "20", &c.maxStreams},
+		{"MAX_CHAINS", "0", &c.maxChains},
 		{"CHAINS_PER_IP_PER_HOUR", "10", &c.chainsPerIP},
 		{"PAIR_CODES_PER_HOUR", "20", &c.pairCodes},
 		{"PAIR_JOINS_PER_IP_PER_HOUR", "30", &c.pairJoins},
@@ -212,7 +214,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 
 	a := api.New(api.Config{
 		Store: st, Hub: hub, Log: log,
-		MaxBytesPerChain: cfg.maxBytesPerChain, MaxRecords: cfg.maxRecords, MaxBlobBytes: cfg.maxBlobBytes,
+		MaxChains: cfg.maxChains, MaxBytesPerChain: cfg.maxBytesPerChain, MaxRecords: cfg.maxRecords, MaxBlobBytes: cfg.maxBlobBytes,
 		MaxBatchRecords: cfg.maxBatchRecords, MaxBatchBytes: cfg.maxBatchBytes,
 		ChainCreates: limiter(cfg.chainsPerIP), PairOpens: limiter(cfg.pairCodes),
 		PairJoins: limiter(cfg.pairJoins), PairReads: limiter(cfg.pairReads),

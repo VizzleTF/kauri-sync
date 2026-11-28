@@ -30,6 +30,7 @@ type Config struct {
 	Hub   *events.Hub
 	Log   *slog.Logger
 
+	MaxChains        int // chains the server keeps; 0 for no cap
 	MaxBytesPerChain int64
 	MaxRecords       int64
 	MaxBlobBytes     int64
@@ -375,10 +376,12 @@ func (a *API) createChain(w http.ResponseWriter, r *http.Request, c *caller) {
 		fail(w, http.StatusBadRequest, "bad keyring")
 		return
 	}
-	err := a.Store.CreateChain(r.Context(), c.chain, req.ChainKey, req.Device.row(req.ChainSig), req.Keyring.Wrapped, req.Keyring.Envelope)
+	err := a.Store.CreateChain(r.Context(), c.chain, req.ChainKey, req.Device.row(req.ChainSig), req.Keyring.Wrapped, req.Keyring.Envelope, a.MaxChains)
 	switch {
 	case errors.Is(err, store.ErrChainExists):
 		fail(w, http.StatusConflict, "the chain exists")
+	case errors.Is(err, store.ErrLimit):
+		fail(w, http.StatusForbidden, "this server takes no new chains")
 	case err != nil:
 		a.internal(w, err)
 	default:
