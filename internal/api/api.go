@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -491,7 +492,7 @@ func (a *API) keyring(w http.ResponseWriter, r *http.Request, c *caller) {
 	want := 0
 	if e := r.URL.Query().Get("epoch"); e != "" {
 		n, err := strconv.Atoi(e)
-		if err != nil || n < 1 {
+		if err != nil || n < 1 || n > math.MaxInt32 {
 			fail(w, http.StatusBadRequest, "bad epoch")
 			return
 		}
