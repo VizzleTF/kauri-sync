@@ -7,6 +7,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -166,6 +167,33 @@ func TestSyncBetweenTwoDevices(t *testing.T) {
 	outsider := e.client(chain)
 	_, err = outsider.Changes(ctx, 0, 10)
 	wantStatus(t, err, http.StatusUnauthorized)
+}
+
+func TestChangesPaging(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := context.Background()
+	a := e.client(kauri.DeriveChain(kauri.NewChainSecret()))
+	dk, err := a.CreateChain(ctx, "A")
+	must(t, err)
+	var recs []kauri.RecordIn
+	for i := range 5 {
+		recs = append(recs, snippet(t, a, dk, 1, fmt.Sprintf("6d2f3c50-0000-4000-8000-00000000000%d", i), "x"))
+	}
+	_, err = a.WriteRecords(ctx, recs)
+	must(t, err)
+	seen, since := 0, int64(0)
+	for {
+		ch, err := a.Changes(ctx, since, 2)
+		must(t, err)
+		seen += len(ch.Records)
+		since = ch.Version
+		if !ch.More {
+			break
+		}
+	}
+	if seen != 5 {
+		t.Fatalf("paging with the returned version saw %d of 5 records", seen)
+	}
 }
 
 func TestReplayAndClock(t *testing.T) {

@@ -164,17 +164,7 @@ func (c *Client) DataKey(ctx context.Context) (uint32, [32]byte, error) {
 	if err := c.Do(ctx, "GET", "/v1/keyring", nil, &k); err != nil {
 		return 0, dk, err
 	}
-	if k.Envelope != "" {
-		env, err := B64.DecodeString(k.Envelope)
-		if err != nil {
-			return 0, dk, err
-		}
-		p, err := c.Device.OpenEnvelope(c.Chain.ID[:], k.Epoch, env)
-		if err == nil && len(p) == 32 {
-			copy(dk[:], p)
-			return k.Epoch, dk, nil
-		}
-	}
+	// only the wrapped copy is authenticated by a key the server lacks; an envelope can be forged
 	w, err := B64.DecodeString(k.Wrapped)
 	if err != nil {
 		return 0, dk, err
